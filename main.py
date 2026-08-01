@@ -1073,7 +1073,24 @@ def route_message(row, data, ocr_map, asr_map):
             ]
         is_known = not sender_hist.empty
 
-        # 4a. Non-urgent personal from known sender (check first to avoid false-positive urgency matching)
+        # 4a. Extreme emergency or critical safety messages (triggers for BOTH known and unknown senders)
+        emergency_terms = ["accident", "met with an accident", "met an accident", "hospital", "clinic",
+                           "ambulance", "police", "icu", "ward", "unwell", "injured", "admitted",
+                           "serious condition", "critical condition", "immediately", "urgent call",
+                           "emergency", "passed away", "critical alert"]
+        is_emergency = any(t in full_lower for t in emergency_terms)
+
+        if is_emergency:
+            return {
+                "message_id": msg_id,
+                "action": "notify",
+                "message_type": "urgent",
+                "reason": "The message contains an emergency alert (medical, accident, or critical contact request) requiring immediate attention.",
+                "confidence": 0.90,
+                "evidence_message_ids": evidence
+            }
+
+        # 4b. Non-urgent personal from known sender (check first to avoid false-positive urgency matching)
         calm_terms = ["no rush", "nothing urgent", "tomorrow", "charging",
                       "had dinner", "reached home", "don't call", "dont call", "talk later"]
         is_calm = any(t in full_lower for t in calm_terms)

@@ -64,3 +64,4 @@ code/
   users based on their historical open/dismiss/report behavior
 - **Evidence justifies decisions**: Historical message IDs are selected based on
   content similarity and user reaction patterns, not just channel membership
+# whatsapp_message_notifier

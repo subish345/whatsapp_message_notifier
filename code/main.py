@@ -115,8 +115,11 @@ class LazyMediaProcessor:
         if self.ocr_reader is None:
             try:
                 import easyocr
-                print("  [LazyMediaProcessor] Initializing EasyOCR Reader (CPU)...")
-                self.ocr_reader = easyocr.Reader(["en"], gpu=False)
+                import torch
+                use_gpu = torch.cuda.is_available()
+                device_name = "GPU" if use_gpu else "CPU"
+                print(f"  [LazyMediaProcessor] Initializing EasyOCR Reader ({device_name})...")
+                self.ocr_reader = easyocr.Reader(["en"], gpu=use_gpu)
             except Exception as e:
                 print(f"  [LazyMediaProcessor] EasyOCR init warning: {e}")
                 return ""
@@ -148,8 +151,11 @@ class LazyMediaProcessor:
         if self.asr_model is None:
             try:
                 import whisper
-                print("  [LazyMediaProcessor] Loading Whisper model (tiny, CPU)...")
-                self.asr_model = whisper.load_model("tiny")
+                import torch
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                device_name = "GPU" if device == "cuda" else "CPU"
+                print(f"  [LazyMediaProcessor] Loading Whisper model (tiny, {device_name})...")
+                self.asr_model = whisper.load_model("tiny", device=device)
             except Exception as e:
                 print(f"  [LazyMediaProcessor] Whisper init warning: {e}")
                 return ""

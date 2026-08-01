@@ -74,14 +74,18 @@ def main():
 
     # Import the router
     sys.path.insert(0, _CODE_DIR)
-    from main import load_all_data, preprocess_media, route_message
+    from main import load_all_data, LazyMediaProcessor, route_message
 
     data = load_all_data()
-    ocr_map, asr_map = preprocess_media(data)
+    media_processor = LazyMediaProcessor(
+        os.path.join(os.path.dirname(_CODE_DIR), "dataset"),
+        data.get("images", pd.DataFrame()),
+        data.get("voice_notes", pd.DataFrame())
+    )
 
     results = []
     for _, row in samples.iterrows():
-        pred = route_message(row, data, ocr_map, asr_map)
+        pred = route_message(row, data, media_processor)
         gt = {
             "action": row["action"],
             "message_type": row["message_type"],

@@ -86,44 +86,88 @@ def load_all_data():
 
 # ======================== MULTIMODAL PREPROCESSING ==========================
 
-def preprocess_media(data):
-    """Run OCR on images and ASR on voice notes. Returns two dicts: id → text."""
-    ocr_map = {}
-    asr_map = {}
+class LazyMediaProcessor:
+    """Lazy media processor. Loads OCR/ASR models on-demand and caches results."""
+    def __init__(self, dataset_dir, images_df, voice_notes_df):
+        self.dataset_dir = dataset_dir
+        self.images_df = images_df
+        self.voice_notes_df = voice_notes_df
+        self.ocr_reader = None
+        self.asr_model = None
+        self.ocr_cache = {}
+        self.asr_cache = {}
 
-    # --- OCR ---
-    try:
-        import easyocr
-        reader = easyocr.Reader(["en"], gpu=False)
-        for _, row in data["images"].iterrows():
-            img_path = os.path.join(DATASET_DIR, row["file_path"])
-            if os.path.exists(img_path):
-                texts = reader.readtext(img_path, detail=0)
-                ocr_map[row["image_id"]] = " ".join(texts)
-        print(f"  OCR: extracted text from {len(ocr_map)} images")
-    except Exception as e:
-        print(f"  OCR warning (falling back to no OCR): {e}")
+    def get_image_text(self, image_id):
+        if pd.isna(image_id) or not image_id:
+            return ""
+        if image_id in self.ocr_cache:
+            return self.ocr_cache[image_id]
+            
+        rows = self.images_df[self.images_df["image_id"] == image_id]
+        if rows.empty:
+            return ""
+        file_path = rows.iloc[0]["file_path"]
+        img_path = os.path.join(self.dataset_dir, file_path)
+        
+        if not os.path.exists(img_path):
+            return ""
+            
+        if self.ocr_reader is None:
+            try:
+                import easyocr
+                print("  [LazyMediaProcessor] Initializing EasyOCR Reader (CPU)...")
+                self.ocr_reader = easyocr.Reader(["en"], gpu=False)
+            except Exception as e:
+                print(f"  [LazyMediaProcessor] EasyOCR init warning: {e}")
+                return ""
+                
+        try:
+            texts = self.ocr_reader.readtext(img_path, detail=0)
+            result = " ".join(texts)
+            self.ocr_cache[image_id] = result
+            return result
+        except Exception as e:
+            print(f"  [LazyMediaProcessor] OCR warning for {image_id}: {e}")
+            return ""
 
-    # --- ASR ---
-    try:
-        import whisper
-        model = whisper.load_model("tiny")
-        for _, row in data["voice_notes"].iterrows():
-            vn_path = os.path.join(DATASET_DIR, row["file_path"])
-            if os.path.exists(vn_path):
-                result = model.transcribe(vn_path)
-                asr_map[row["voice_note_id"]] = result["text"].strip()
-        print(f"  ASR: transcribed {len(asr_map)} voice notes")
-    except Exception as e:
-        print(f"  ASR warning (falling back to no ASR): {e}")
-
-    return ocr_map, asr_map
+    def get_voice_text(self, voice_note_id):
+        if pd.isna(voice_note_id) or not voice_note_id:
+            return ""
+        if voice_note_id in self.asr_cache:
+            return self.asr_cache[voice_note_id]
+            
+        rows = self.voice_notes_df[self.voice_notes_df["voice_note_id"] == voice_note_id]
+        if rows.empty:
+            return ""
+        file_path = rows.iloc[0]["file_path"]
+        vn_path = os.path.join(self.dataset_dir, file_path)
+        
+        if not os.path.exists(vn_path):
+            return ""
+            
+        if self.asr_model is None:
+            try:
+                import whisper
+                print("  [LazyMediaProcessor] Loading Whisper model (tiny, CPU)...")
+                self.asr_model = whisper.load_model("tiny")
+            except Exception as e:
+                print(f"  [LazyMediaProcessor] Whisper init warning: {e}")
+                return ""
+                
+        try:
+            res = self.asr_model.transcribe(vn_path)
+            result = res["text"].strip()
+            self.asr_cache[voice_note_id] = result
+            return result
+        except Exception as e:
+            print(f"  [LazyMediaProcessor] Whisper transcription warning for {voice_note_id}: {e}")
+            return ""
 
 
 # ========================= TEXT UTILITIES ===================================
 
-def get_full_text(row, ocr_map, asr_map):
-    """Combine message_text + OCR/ASR media text into one string."""
+def get_full_text(row, media_processor):
+    """Combine message_text + lazy OCR/ASR media text into one string."""
     raw = str(row.get("message_text", ""))
     if pd.isna(row.get("message_text")) or raw == "nan":
         raw = ""
@@ -131,10 +175,12 @@ def get_full_text(row, ocr_map, asr_map):
     media_text = ""
     media_type = row.get("media_type")
     media_id = row.get("media_id")
-    if media_type == "image" and media_id in ocr_map:
-        media_text = ocr_map[media_id]
-    elif media_type == "voice" and media_id in asr_map:
-        media_text = asr_map[media_id]
+    
+    if media_processor:
+        if media_type == "image":
+            media_text = media_processor.get_image_text(media_id)
+        elif media_type == "voice":
+            media_text = media_processor.get_voice_text(media_id)
 
     return (raw + " " + media_text).strip()
 
@@ -534,7 +580,7 @@ def route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, ap
 
 # ==================== MAIN ROUTING ENGINE ===================================
 
-def route_message(row, data, ocr_map, asr_map):
+def route_message(row, data, media_processor):
     """
     Multi-layered routing engine:
       Layer 0: Safety/Scam & prompt injection AI routing (if GEMINI_API_KEY exists)
@@ -553,7 +599,7 @@ def route_message(row, data, ocr_map, asr_map):
     fwd_count = row.get("forwarded_count", 0)
     media_type = row.get("media_type")
 
-    full_text = get_full_text(row, ocr_map, asr_map)
+    full_text = get_full_text(row, media_processor)
     full_lower = full_text.lower()
     evidence = find_best_evidence(row, full_text, data)
     ev_reactions = get_evidence_reactions(evidence, data)
@@ -1019,7 +1065,7 @@ def route_message(row, data, ocr_map, asr_map):
 
         # 3i. General group fallback — check voice notes for urgency
         if media_type == "voice":
-            voice_text = asr_map.get(row.get("media_id"), "")
+            voice_text = media_processor.get_voice_text(row.get("media_id")) if media_processor else ""
             vt_lower = voice_text.lower()
             if any(t in vt_lower for t in ["urgent", "clinic", "hospital", "unwell", "dad", "emergency", "call now", "please"]):
                 return {
@@ -1234,14 +1280,12 @@ def main():
             "message_text": args.text
         }
         
-        ocr_map = {}
-        asr_map = {}
-        
         # Check if AI routing is active
         api_active = "Active (via GEMINI_API_KEY)" if os.environ.get("GEMINI_API_KEY") else "Inactive (falling back to Deterministic rules)"
         print(f"  AI Routing Status: {api_active}")
 
-        pred = route_message(pd.Series(row), data, ocr_map, asr_map)
+        media_processor = LazyMediaProcessor(DATASET_DIR, data.get("images", pd.DataFrame()), data.get("voice_notes", pd.DataFrame()))
+        pred = route_message(pd.Series(row), data, media_processor)
         print(f"\nRouting Result for '{args.text}':")
         print(f"  Action:       {pred['action'].upper()}")
         print(f"  Message Type: {pred['message_type']}")
@@ -1255,8 +1299,8 @@ def main():
     print(f"  Historical messages: {len(data['history'])}")
     print(f"  Users: {len(data['users'])}")
 
-    print("\n[2/3] Preprocessing media (OCR + ASR)...")
-    ocr_map, asr_map = preprocess_media(data)
+    print("\n[2/3] Initializing lazy media processor (ASR/OCR models load on-demand)...")
+    media_processor = LazyMediaProcessor(DATASET_DIR, data.get("images", pd.DataFrame()), data.get("voice_notes", pd.DataFrame()))
 
     print("\n[3/3] Routing messages...")
     predictions = []
@@ -1266,7 +1310,7 @@ def main():
     print(f"  AI Routing Status: {api_active}")
 
     for _, row in data["messages"].iterrows():
-        pred = route_message(row, data, ocr_map, asr_map)
+        pred = route_message(row, data, media_processor)
         predictions.append(pred)
 
     out_df = pd.DataFrame(predictions)

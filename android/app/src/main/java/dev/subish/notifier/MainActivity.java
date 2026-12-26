@@ -1,6 +1,8 @@
 package dev.subish.notifier;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import java.util.EnumMap;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -19,6 +21,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private LinearLayout layout;
     private TextView stats;
+    private final EnumMap<Learning.Topic, Button> topics = new EnumMap<>(Learning.Topic.class);
     private static final int INK = 0xff13362f, GREEN = 0xff00695c;
     private final SharedPreferences.OnSharedPreferenceChangeListener listener = (p, key) -> updateStats();
 
@@ -51,7 +54,7 @@ public final class MainActivity extends Activity {
         return t;
     }
 
-    private void button(String text, View.OnClickListener action) {
+    private Button button(String text, View.OnClickListener action) {
         Button b = new Button(this);
         b.setAllCaps(false);
         b.setText(text);
@@ -59,11 +62,49 @@ public final class MainActivity extends Activity {
         b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(GREEN));
         b.setOnClickListener(action);
         layout.addView(b);
+        return b;
     }
 
     private void updateStats() {
         stats.setText(getString(R.string.counts, prefs.getInt("URGENT", 0),
-            prefs.getInt("DIGEST", 0), prefs.getInt("RISK", 0), prefs.getInt("REVIEW", 0)));
+            prefs.getInt("PRIORITY", 0), prefs.getInt("DIGEST", 0), prefs.getInt("RISK", 0),
+            prefs.getInt("REVIEW", 0)));
+        for (Learning.Topic t : topics.keySet()) {
+            int score = prefs.getInt(t.key(), 0);
+            topics.get(t).setText(getString(R.string.topic_score, t.label,
+                score >= Learning.THRESHOLD ? "Priority" : "Later", score));
+        }
+    }
+
+    private void correct(Learning.Topic topic) {
+        new AlertDialog.Builder(this)
+            .setTitle(topic.label)
+            .setItems(new String[]{"Prioritize", "Keep for later", "Reset score"}, (dialog, index) -> {
+                if (!prefs.getBoolean("learning", false)) return;
+                Observer.clearPending();
+                int value = index == 0 ? Learning.THRESHOLD : index == 1 ? -Learning.THRESHOLD : 0;
+                prefs.edit().putInt(topic.key(), value).apply();
+            }).show();
+    }
+
+    private void learningControls() {
+        boolean learning = prefs.getBoolean("learning", false);
+        label("Personal priority", 22, INK).setTypeface(Typeface.DEFAULT_BOLD);
+        label("When enabled, Android-reported opens add 1 and individual dismissals subtract 1. "
+            + "At +3, similar previews count as personal priority and leave the hourly digest. "
+            + "Only topic scores are saved. Original alerts stay on.", 15, INK);
+        button(learning ? "Pause learning and personalization" : "Enable learning", v -> {
+            Observer.clearPending();
+            prefs.edit().putBoolean("learning", !learning).apply();
+            render();
+        });
+        if (learning) {
+            label("Tap a topic to correct it. Scores range from −6 to +6. Observation must be on to learn.", 15, INK);
+            for (Learning.Topic t : Learning.Topic.values())
+                topics.put(t, button(t.label, v -> correct(t)));
+            updateStats();
+        }
+        button("Forget learned scores", v -> Observer.forget(prefs));
     }
 
     private void summaries(boolean enabled) {
@@ -74,6 +115,7 @@ public final class MainActivity extends Activity {
     }
 
     private void render() {
+        topics.clear();
         boolean access = Observer.hasAccess(this);
         boolean enabled = prefs.getBoolean("enabled", false);
         boolean school = prefs.getBoolean("school", false);
@@ -99,10 +141,10 @@ public final class MainActivity extends Activity {
         stats = label("", 21, INK);
         updateStats();
         label("Counts reflect preview events. Updates can repeat. WhatsApp alerts stay unchanged.", 15, INK);
-        label("Android grants access to all notifications. Notice checks the app first, reads only WhatsApp and WhatsApp Business message previews, and saves only counts and settings on this device.", 16, INK);
+        label("Android grants access to all notifications. Notice checks the app first, reads only WhatsApp and WhatsApp Business message previews, and saves only counts, optional topic scores and settings on this device.", 16, INK);
         button(enabled ? "Pause observation" : "Enable observation", v -> {
             prefs.edit().putBoolean("enabled", !enabled).apply();
-            if (enabled) summaries(false);
+            if (enabled) { Observer.clearPending(); summaries(false); }
             render();
         });
         button("Manage notification access", v -> {
@@ -127,7 +169,9 @@ public final class MainActivity extends Activity {
                 render();
             });
         }
+        learningControls();
         button("Clear counts and reset preferences", v -> {
+            Observer.clearPending();
             summaries(false);
             prefs.edit().clear().apply();
             render();

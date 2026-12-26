@@ -37,6 +37,55 @@ public final class Observer extends NotificationListenerService {
         }
     };
 
+    // Accessed only from the activity and listener on Android's main thread.
+    private static final Learning active = new Learning();
+
+    static void forget(SharedPreferences p) {
+        active.clear();
+        SharedPreferences.Editor edit = p.edit();
+        for (Learning.Topic t : Learning.Topic.values()) edit.remove(t.key());
+        edit.apply();
+    }
+
+    static void clearPending() { active.clear(); }
+
+    static Router.Decision observe(SharedPreferences p, String key, long posted, String preview) {
+        active.track(key, posted, null);
+        if (!p.getBoolean("enabled", false)) return null;
+        Router.Decision base = Router.classify(preview, p.getBoolean("school", false));
+        Router.Decision result = base;
+        if (p.getBoolean("learning", false)) {
+            Learning.Topic topic = Learning.topic(preview, base);
+            if (topic != null) {
+                active.track(key, posted, topic);
+                result = Learning.recommend(base, p.getInt(topic.key(), 0));
+            }
+        }
+        String counter = result.name();
+        SharedPreferences.Editor edit = p.edit().putInt(counter, p.getInt(counter, 0) + 1);
+        if (p.getBoolean("summaries", false) && result == Router.Decision.DIGEST)
+            edit.putInt("pending", p.getInt("pending", 0) + 1);
+        edit.apply();
+        return result;
+    }
+
+    static void feedback(SharedPreferences p, String key, long posted, int reason) {
+        Learning.Topic topic = active.take(key, posted);
+        if (topic == null || !p.getBoolean("enabled", false) || !p.getBoolean("learning", false))
+            return;
+        if (reason != REASON_CLICK && reason != REASON_CANCEL) return;
+        int next = Learning.update(p.getInt(topic.key(), 0), reason == REASON_CLICK);
+        p.edit().putInt(topic.key(), next).apply();
+    }
+
+    @Override public void onNotificationRemoved(StatusBarNotification event, RankingMap ranking, int reason) {
+        if (event != null && Router.accepts(event.getPackageName())) {
+            feedback(prefs(this), event.getKey(), event.getPostTime(), reason);
+            Long timestamp = seen.get(event.getKey());
+            if (timestamp != null && timestamp == event.getPostTime()) seen.remove(event.getKey());
+        }
+    }
+
     @Override public void onNotificationPosted(StatusBarNotification event) {
         if (event == null || !Router.accepts(event.getPackageName())) return;
         SharedPreferences p = prefs(this);
@@ -48,20 +97,18 @@ public final class Observer extends NotificationListenerService {
         Long previous = seen.put(event.getKey(), event.getPostTime());
         if (previous != null && previous == event.getPostTime()) return;
 
-        Router.Decision decision = Router.Decision.REVIEW;
+        String text = null;
         try {
             CharSequence preview = n.extras.getCharSequence(Notification.EXTRA_TEXT);
-            if (preview != null && preview.length() <= 2048)
-                decision = Router.classify(preview.toString(), p.getBoolean("school", false));
+            if (preview != null && preview.length() <= 2048) text = preview.toString();
         } catch (RuntimeException malformedExtras) {
             // Never log notification contents or exception details.
         }
-        String key = decision.name();
-        SharedPreferences.Editor edit = p.edit().putInt(key, p.getInt(key, 0) + 1);
-        if (p.getBoolean("summaries", false) && decision == Router.Decision.DIGEST)
-            edit.putInt("pending", p.getInt("pending", 0) + 1);
-        edit.apply();
+        observe(p, event.getKey(), event.getPostTime(), text);
     }
 
-    @Override public void onListenerDisconnected() { seen.clear(); }
+    @Override public void onListenerDisconnected() {
+        seen.clear();
+        active.clear();
+    }
 }

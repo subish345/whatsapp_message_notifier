@@ -1,3 +1,4 @@
 <resources>
-    <string name="counts">Urgent   %1$d      Later   %2$d\nRisk   %3$d      Unreadable   %4$d</string>
+    <string name="counts">Urgent · %1$d\nPersonal priority · %2$d\nLater · %3$d\nRisk · %4$d\nUnreadable · %5$d</string>
+    <string name="topic_score">%1$s  ·  %2$s  (%3$+d)</string>
 </resources>

@@ -5,7 +5,7 @@ import java.util.regex.Pattern;
 
 /** Stateless preview classifier. Recommendations never dismiss a notification. */
 final class Router {
-    enum Decision { URGENT, DIGEST, RISK, REVIEW }
+    enum Decision { URGENT, PRIORITY, DIGEST, RISK, REVIEW }
     private static final Pattern RISK = Pattern.compile(
         "\\b(?:send|share|enter|confirm|reply with)\\s+(?:(?:your|the|an)\\s+)?(?:otp|password|pin|verification code)\\b"
         + "|ignore (?:all )?previous (?:routing )?rules|verify now|otp.{0,25}confirm karo");

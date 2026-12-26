@@ -29,7 +29,7 @@ Setting GEMINI_API_KEY enables external processing in batch and live modes. Mess
 
 ## Android companion
 
-[Build and test Notice](android/README.md) on Android 8 or newer. This is a separate Java app with offline English, Tamil and Tanglish rules, school priority, local counts, optional hourly digests and quiet hours. It observes WhatsApp previews without cancelling alerts. Android notification access does not expose full chats or voice recordings. iOS has no equivalent general listener for other apps.
+[Build and test Notice](android/README.md) on Android 8 or newer. This is a separate Java app with offline English, Tamil and Tanglish rules, opt-in topic learning, school priority, local counts, optional hourly digests and quiet hours. It observes WhatsApp previews without cancelling alerts. Android notification access does not expose full chats or voice recordings. iOS has no equivalent general listener for other apps.
 
 ## CPU media processing for the Python router
 

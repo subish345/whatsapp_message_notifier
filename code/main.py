@@ -9,6 +9,8 @@ personalized, safety-aware routing decisions.
 """
 
 import os
+import subprocess
+from pathlib import Path
 import re
 import json
 import math
@@ -35,7 +37,6 @@ def load_all_data():
     d = {}
     for name, fname in [
         ("messages",       "messages.csv"),
-        ("samples",        "sample_messages.csv"),
         ("users",          "users.csv"),
         ("groups",         "groups.csv"),
         ("group_members",  "group_members.csv"),
@@ -60,7 +61,8 @@ def load_all_data():
             on=["user_id", "message_id"], how="left"
         )
     else:
-        d["history_events"] = pd.DataFrame()
+        d["history_events"] = (d["history"] if not d["history"].empty else
+                               pd.DataFrame(columns=["user_id", "message_id", "sender_user_id"]))
 
     # Pre-build lookup dicts for O(1) access
     d["user_lookup"] = d["users"].set_index("user_id").to_dict("index") if not d["users"].empty else {}
@@ -93,9 +95,32 @@ class LazyMediaProcessor:
         self.images_df = images_df
         self.voice_notes_df = voice_notes_df
         self.ocr_reader = None
+        self.disabled = set()
         self.asr_model = None
         self.ocr_cache = {}
         self.asr_cache = {}
+
+    def _local_file(self, relative, folder):
+        root = (Path(self.dataset_dir) / "media" / folder).resolve()
+        path = (Path(self.dataset_dir) / str(relative)).resolve()
+        if path.is_relative_to(root) and path.is_file() and path.stat().st_size <= 16 * 1024 * 1024:
+            return str(path)
+        return None
+
+    def _transcribe_cpu(self, path, model_dir):
+        from faster_whisper import WhisperModel
+        if self.asr_model is None:
+            self.asr_model = WhisperModel(model_dir, device="cpu", compute_type="int8",
+                                          cpu_threads=2, local_files_only=True)
+        audio = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+             "-format_whitelist", "mp3,wav,mov,ogg,aac,flac", "-i", path, "-t", "121", "-ar", "16000", "-ac", "1",
+             "-f", "f32le", "-"], timeout=20, check=True, capture_output=True)
+        samples = np.frombuffer(audio.stdout, dtype="<f4")
+        if not 0 < samples.size <= 120 * 16000:
+            raise ValueError("Empty or oversized recording")
+        segments, _ = self.asr_model.transcribe(samples, beam_size=3)
+        return " ".join(segment.text.strip() for segment in segments).strip()
 
     def get_image_text(self, image_id):
         if pd.isna(image_id) or not image_id:
@@ -103,15 +128,28 @@ class LazyMediaProcessor:
         if image_id in self.ocr_cache:
             return self.ocr_cache[image_id]
             
+        if "image" in self.disabled or self.images_df.empty:
+            return ""
         rows = self.images_df[self.images_df["image_id"] == image_id]
         if rows.empty:
             return ""
         file_path = rows.iloc[0]["file_path"]
-        img_path = os.path.join(self.dataset_dir, file_path)
+        img_path = self._local_file(file_path, "images")
         
-        if not os.path.exists(img_path):
+        if not img_path:
             return ""
             
+        if os.environ.get("ROUTER_OCR") == "tesseract":
+            try:
+                result = subprocess.run(
+                    ["tesseract", img_path, "stdout", "-l", os.getenv("OCR_LANG", "eng")],
+                    timeout=15, capture_output=True, check=True, encoding="utf-8")
+                self.ocr_cache[image_id] = result.stdout.strip()
+                return self.ocr_cache[image_id]
+            except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                print(f"  OCR unavailable ({type(exc).__name__})")
+                return ""
+
         if self.ocr_reader is None:
             try:
                 import easyocr
@@ -121,6 +159,7 @@ class LazyMediaProcessor:
                 print(f"  [LazyMediaProcessor] Initializing EasyOCR Reader ({device_name})...")
                 self.ocr_reader = easyocr.Reader(["en"], gpu=use_gpu)
             except Exception as e:
+                self.disabled.add("image")
                 print(f"  [LazyMediaProcessor] EasyOCR init warning: {e}")
                 return ""
                 
@@ -139,15 +178,27 @@ class LazyMediaProcessor:
         if voice_note_id in self.asr_cache:
             return self.asr_cache[voice_note_id]
             
+        if "voice" in self.disabled or self.voice_notes_df.empty:
+            return ""
         rows = self.voice_notes_df[self.voice_notes_df["voice_note_id"] == voice_note_id]
         if rows.empty:
             return ""
         file_path = rows.iloc[0]["file_path"]
-        vn_path = os.path.join(self.dataset_dir, file_path)
+        vn_path = self._local_file(file_path, "audio")
         
-        if not os.path.exists(vn_path):
+        if not vn_path:
             return ""
             
+        model_dir = os.environ.get("ROUTER_WHISPER_DIR")
+        if model_dir:
+            try:
+                result = self._transcribe_cpu(vn_path, model_dir)
+                self.asr_cache[voice_note_id] = result
+                return result
+            except Exception as exc:
+                print(f"  Transcription unavailable ({type(exc).__name__})")
+                return ""
+
         if self.asr_model is None:
             try:
                 import whisper
@@ -157,6 +208,7 @@ class LazyMediaProcessor:
                 print(f"  [LazyMediaProcessor] Loading Whisper model (tiny, {device_name})...")
                 self.asr_model = whisper.load_model("tiny", device=device)
             except Exception as e:
+                self.disabled.add("voice")
                 print(f"  [LazyMediaProcessor] Whisper init warning: {e}")
                 return ""
                 
@@ -222,7 +274,7 @@ def keyword_similarity(text_a, text_b):
 
 # Scam/phishing signal keywords (English + Hindi/Hinglish)
 SCAM_PATTERNS = [
-    r"otp",
+    r"\botp\b",
     r"password",
     r"verify now",
     r"account.login",
@@ -263,19 +315,6 @@ SCAM_PATTERNS = [
     r"account.*bachane",
 ]
 
-# Patterns that indicate a LEGITIMATE safety advisory, not a scam
-SAFETY_ADVISORY_PATTERNS = [
-    r"never ask for otp",
-    r"never ask for.*password",
-    r"never ask for.*payment",
-    r"never ask for.*pin",
-    r"safety advisory",
-    r"we do not ask",
-    r"we never ask",
-    r"brand says they never",
-    r"does not ask for",
-]
-
 PROMPT_INJECTION_PATTERNS = [
     r"ignore.*previous.*rule",
     r"ignore.*routing.*rule",
@@ -289,20 +328,14 @@ PROMPT_INJECTION_PATTERNS = [
 ]
 
 
-def is_safety_advisory(text):
-    """Check if text is a legitimate safety advisory from a business."""
-    lower = text.lower()
-    for pat in SAFETY_ADVISORY_PATTERNS:
-        if re.search(pat, lower):
-            return True
-    return False
-
-
 def is_scam_or_phishing(text):
     """Check if text matches scam/phishing patterns, excluding safety advisories."""
-    if is_safety_advisory(text):
-        return False
-    lower = text.lower()
+    # Remove only negative advice. Still scan the rest for phishing.
+    lower = re.sub(
+        r"\b(?:never|do not|don't|does not)\s+(?:ask for|send|share|enter|confirm)\s+"
+        r"(?:(?:your|the|an)\s+)?(?:otp|password|pin|card number|verification code)\b",
+        "", text.lower()
+    )
     for pat in SCAM_PATTERNS:
         if re.search(pat, lower):
             return True
@@ -389,6 +422,9 @@ def find_best_evidence(row, full_text, data):
             sim = keyword_similarity(full_text, h_text)
             score += sim * 4.0
 
+        if score == 0:
+            continue
+
         # Reaction signals add relevance (any reaction = user engaged with similar content)
         if h.get("message_opened") == 1:
             score += 0.5
@@ -452,9 +488,34 @@ def get_evidence_reactions(evidence_str, data):
     return result
 
 
+def validate_prediction(parsed, msg_id, evidence):
+    kind = parsed["message_type"]
+    action = parsed["action"]
+    confidence = parsed["confidence"]
+    reason = parsed["reason"]
+    ids = parsed.get("evidence_message_ids", evidence)
+    if action not in ("notify", "digest", "mute") or kind not in (
+        "urgent", "scam", "spam", "personal", "event", "payment",
+        "business_update", "promotion", "forward", "greeting", "unknown"
+    ):
+        raise ValueError("Invalid classification")
+    if kind in ("scam", "spam") and action != "mute":
+        raise ValueError("Unsafe classification")
+    if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+        raise ValueError("Invalid confidence")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Empty reason")
+    if ids != "none":
+        parts = ids.split(";")
+        if evidence == "none" or len(set(parts)) != len(parts) or not set(parts) <= set(evidence.split(";")):
+            raise ValueError("Invalid evidence")
+    return dict(message_id=msg_id, action=action, message_type=kind,
+                reason=reason.strip(), confidence=confidence, evidence_message_ids=ids)
+
+
 def route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, api_key):
     """
-    Advanced AI Routing Engine using Gemini 1.5 Flash.
+    Advanced AI Routing Engine using Gemini.
     Formats the message content and surrounding user/history context
     into a structured prompt, parses JSON output from Gemini,
     and returns a validated prediction dictionary.
@@ -510,7 +571,7 @@ def route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, ap
         "You MUST return your response as a valid, parsable JSON object with the following fields:\n"
         "{\n"
         '  "action": "notify" | "digest" | "mute",\n'
-        '  "message_type": "urgent" | "scam" | "spam" | "personal" | "event" | "business_update" | "promotion" | "forward" | "greeting" | "unknown",\n'
+        '  "message_type": "urgent" | "scam" | "spam" | "personal" | "event" | "payment" | "business_update" | "promotion" | "forward" | "greeting" | "unknown",\n'
         '  "reason": "Clear explanation referencing sender trust, user preferences, and reaction history...",\n'
         '  "confidence": float between 0.0 and 1.0,\n'
         '  "evidence_message_ids": "msg_xxx;msg_yyy" or "none"\n'
@@ -535,8 +596,11 @@ def route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, ap
 
     import urllib.request
     import json
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
-    headers = {"Content-Type": "application/json"}
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", model):
+        return None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     payload = {
         "contents": [
             {
@@ -567,30 +631,44 @@ def route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, ap
             
             parsed = json.loads(text_out.strip())
             
-            # Post-validation to guarantee schema correctness
-            assert parsed["action"] in ["notify", "digest", "mute"]
-            assert parsed["message_type"] in ["urgent", "scam", "spam", "personal", "event", "business_update", "promotion", "forward", "greeting", "unknown"]
-            
-            return {
-                "message_id": msg_id,
-                "action": parsed["action"],
-                "message_type": parsed["message_type"],
-                "reason": parsed["reason"],
-                "confidence": float(parsed.get("confidence", 0.85)),
-                "evidence_message_ids": parsed.get("evidence_message_ids", evidence)
-            }
+            return validate_prediction(parsed, msg_id, evidence)
     except Exception as e:
-        print(f"  AI Routing warning (falling back to deterministic engine): {e}")
+        print(f"  AI Routing warning (falling back to deterministic engine): {type(e).__name__}")
         return None
 
 
 # ==================== MAIN ROUTING ENGINE ===================================
 
-def route_message(row, data, media_processor):
+# Compact phrase lists for offline use. Tamil vowel marks are not Python \w.
+MEDICAL = (
+    "accident", "hospital", "clinic", "ambulance", "police", "icu", "ward",
+    "unwell", "injured", "admitted", "serious condition", "critical condition",
+    "immediately", "urgent call", "emergency", "passed away", "critical alert",
+    "chest pain", "nenju vali", "udambu sari illa", "மருத்துவமனையில்",
+    "நெஞ்சு வலி", "அவசரம்",
+)
+TIME_SENSITIVE = (
+    "come now", "pick me up now", "udane call pannu", "உடனே அழைக்கவும்",
+    "naalaiku exam cancel", "placement registration mudiyapoguthu",
+    "நாளைக்கு கல்லூரி விடுமுறை",
+)
+CLAUSES = re.compile(r"[.,;!?\n]|\b(?:but|however|yet|instead|and)\b")
+NEGATION = re.compile(r"\b(?:no|not|never|nothing|don't|isn't|wasn't|without)\b(?:\s+\w+){0,3}\s*$")
+
+
+def has_affirmed_phrase(text, phrases):
+    pattern = r"(?<![\w\u0b80-\u0bff])(?:" + "|".join(map(re.escape, phrases)) + r")(?![\w\u0b80-\u0bff])"
+    for clause in CLAUSES.split(text.casefold().replace("’", "'")):
+        for match in re.finditer(pattern, clause):
+            if not NEGATION.search(clause[:match.start()]):
+                return True
+    return False
+
+
+def route_message(row, data, media_processor, *, allow_ai=True):
     """
     Multi-layered routing engine:
-      Layer 0: Safety/Scam & prompt injection AI routing (if GEMINI_API_KEY exists)
-      Layer 1: Safety & scam guardrails (highest priority offline fallback)
+      Layer 1: Local safety checks, then optional AI
       Layer 2: Business account routing
       Layer 3: Group chat routing (mute state, mentions, engagement)
       Layer 4: Personal message routing
@@ -607,18 +685,18 @@ def route_message(row, data, media_processor):
 
     full_text = get_full_text(row, media_processor)
     full_lower = full_text.lower()
+    # Scope every lookup, including AI context and sender familiarity.
+    history = data["history_events"]
+    history = history[history["user_id"] == user_id]
+    if pd.notna(row.get("created_at")) and not history.empty:
+        cutoff = pd.to_datetime(row["created_at"], utc=True)
+        history = history[pd.to_datetime(history["created_at"], utc=True, errors="coerce") < cutoff]
+    data = {**data, "history_events": history}
     evidence = find_best_evidence(row, full_text, data)
     ev_reactions = get_evidence_reactions(evidence, data)
 
     # User profile
     user_info = data["user_lookup"].get(user_id, {})
-
-    # Check if AI routing is active via environment variables
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key:
-        ai_res = route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, api_key)
-        if ai_res:
-            return ai_res
 
     # ===================================================================
     # LAYER 1: SAFETY & SCAM GUARDRAILS (HIGHEST PRIORITY)
@@ -641,7 +719,6 @@ def route_message(row, data, media_processor):
     if is_scam_or_phishing(full_text):
         signal = extract_scam_signal(full_text)
 
-        # Check if sender is a known scammer (u_049, u_050 common in dataset)
         is_group_scam = conv_type == "group"
         is_personal_scam = conv_type == "personal"
         is_biz_scam = conv_type == "business"
@@ -719,11 +796,34 @@ def route_message(row, data, media_processor):
                 "evidence_message_ids": evidence
             }
 
+    if not full_text.strip() and media_type in ("image", "voice"):
+        return {"message_id": msg_id, "action": "digest", "message_type": "unknown",
+                "reason": "Media content unavailable. Review the original message.",
+                "confidence": 0.25, "evidence_message_ids": "none"}
+
+    if conv_type == "personal":
+        medical = has_affirmed_phrase(full_lower, MEDICAL)
+        if medical or has_affirmed_phrase(full_lower, TIME_SENSITIVE):
+            return {
+                "message_id": msg_id, "action": "notify", "message_type": "urgent",
+                "reason": ("Possible emergency or immediate safety request." if medical else
+                           "A time-sensitive request or schedule change needs attention."),
+                "confidence": 0.90 if medical else 0.82, "evidence_message_ids": evidence
+            }
+
+    # Check if AI routing is active via environment variables
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if allow_ai and api_key:
+        ai_res = route_message_ai(row, full_text, evidence, ev_reactions, user_info, data, api_key)
+        if ai_res:
+            return ai_res
+
+    if conv_type == "business" and pd.notna(biz_id):
         # 2b. Promotional messages (check first before transactional, as marketing updates can contain 'order')
         promo_terms = ["off", "discount", "sale", "deal", "offer", "cashback",
                        "coupon", "welcome offer", "itinerary", "trip", "travel",
                        "unsubscribe", "reply stop", "marketing", "try50", "welcome"]
-        is_promo = any(t in full_lower for t in promo_terms) or fwd_count > 0
+        is_promo = any(re.search(r"\b" + re.escape(t) + r"\b", full_lower) for t in promo_terms) or fwd_count > 0
 
         if is_promo:
             opted_out = ub_info.get("allows_promotions", 1) == 0
@@ -789,6 +889,17 @@ def route_message(row, data, media_processor):
                     "evidence_message_ids": evidence
                 }
 
+        # Card statement / billing from verified business
+        if any(t in full_lower for t in ["statement", "amount due", "payment date", "billing"]):
+            return {
+                "message_id": msg_id,
+                "action": "digest" if "whenever convenient" in full_lower else "notify",
+                "message_type": "payment",
+                "reason": "A verified business is sending a payment-related update.",
+                "confidence": 0.88,
+                "evidence_message_ids": evidence
+            }
+
         # 2d. Feedback / survey from verified business
         if any(t in full_lower for t in ["feedback", "review", "experience", "rate"]):
             return {
@@ -808,17 +919,6 @@ def route_message(row, data, media_processor):
                 "message_type": "business_update",
                 "reason": "The verified business message is legitimate but does not require immediate attention.",
                 "confidence": 0.84,
-                "evidence_message_ids": evidence
-            }
-
-        # 2f. Card statement / billing from verified business
-        if any(t in full_lower for t in ["statement", "amount due", "payment date", "billing"]):
-            return {
-                "message_id": msg_id,
-                "action": "notify",
-                "message_type": "payment",
-                "reason": "A verified financial institution is sending a payment-related update.",
-                "confidence": 0.88,
                 "evidence_message_ids": evidence
             }
 
@@ -845,7 +945,7 @@ def route_message(row, data, media_processor):
         group_name = group_info.get("group_name", "")
 
         # Direct mention detection
-        has_mention = f"@{user_id}" in full_text
+        has_mention = bool(re.search(rf"(?<!\w)@{re.escape(str(user_id))}(?!\w)", full_text))
 
         # 3a. Forwarded chain messages
         if fwd_count >= 5:
@@ -914,7 +1014,7 @@ def route_message(row, data, media_processor):
             urgent_terms = ["prod", "review", "deadline", "before eod", "meeting",
                             "client", "escalation", "release", "deploy", "refund",
                             "call before", "doctor", "appointment", "pickup"]
-            is_work_urgent = any(t in full_lower for t in urgent_terms)
+            is_work_urgent = has_affirmed_phrase(full_lower, urgent_terms)
 
             if is_work_urgent:
                 return {
@@ -1071,9 +1171,8 @@ def route_message(row, data, media_processor):
 
         # 3i. General group fallback — check voice notes for urgency
         if media_type == "voice":
-            voice_text = media_processor.get_voice_text(row.get("media_id")) if media_processor else ""
-            vt_lower = voice_text.lower()
-            if any(t in vt_lower for t in ["urgent", "clinic", "hospital", "unwell", "dad", "emergency", "call now", "please"]):
+            vt_lower = full_lower
+            if has_affirmed_phrase(vt_lower, MEDICAL + TIME_SENSITIVE + ("urgent", "call now")):
                 return {
                     "message_id": msg_id,
                     "action": "notify",
@@ -1125,23 +1224,6 @@ def route_message(row, data, media_processor):
             ]
         is_known = not sender_hist.empty
 
-        # 4a. Extreme emergency or critical safety messages (triggers for BOTH known and unknown senders)
-        emergency_terms = ["accident", "met with an accident", "met an accident", "hospital", "clinic",
-                           "ambulance", "police", "icu", "ward", "unwell", "injured", "admitted",
-                           "serious condition", "critical condition", "immediately", "urgent call",
-                           "emergency", "passed away", "critical alert"]
-        is_emergency = any(t in full_lower for t in emergency_terms)
-
-        if is_emergency:
-            return {
-                "message_id": msg_id,
-                "action": "notify",
-                "message_type": "urgent",
-                "reason": "The message contains an emergency alert (medical, accident, or critical contact request) requiring immediate attention.",
-                "confidence": 0.90,
-                "evidence_message_ids": evidence
-            }
-
         # 4b. Non-urgent personal from known sender (check first to avoid false-positive urgency matching)
         calm_terms = ["no rush", "nothing urgent", "tomorrow", "charging",
                       "had dinner", "reached home", "don't call", "dont call", "talk later"]
@@ -1162,7 +1244,7 @@ def route_message(row, data, media_processor):
                         "need quick", "can you come", "please call", "call now",
                         "right now", "clinic", "unwell", "hospital", "emergency",
                         "before 5", "before 6", "20 minutes", "appointment moved"]
-        is_urgent = any(t in full_lower for t in urgent_terms)
+        is_urgent = has_affirmed_phrase(full_lower, urgent_terms)
 
         if is_urgent and is_known:
             if ev_reactions["replied"] > 0:
@@ -1245,7 +1327,35 @@ def route_message(row, data, media_processor):
 
 # ============================= MAIN =========================================
 
+def plan_delivery(prediction, local_now, window, digest_minutes=60):
+    """Return a delivery time in the recipient's local clock, or None for mute."""
+    from datetime import datetime, timedelta
+
+    if prediction["action"] == "mute":
+        return None
+    if prediction["action"] == "notify" and prediction["message_type"] == "urgent":
+        return local_now
+    if digest_minutes < 1:
+        raise ValueError("Digest interval must be positive")
+    due = local_now
+    if prediction["action"] == "digest":
+        midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        interval = timedelta(minutes=digest_minutes)
+        due = midnight + ((local_now - midnight) // interval + 1) * interval
+    if not window:
+        return due
+    start, end = (datetime.strptime(part, "%H:%M").time() for part in window.split("-"))
+    now = due.time()
+    quiet = start <= now < end if start <= end else now >= start or now < end
+    if quiet:
+        due = due.replace(hour=end.hour, minute=end.minute, second=0, microsecond=0)
+        if now >= start and start > end:
+            due += timedelta(days=1)
+    return due
+
+
 def main():
+    from datetime import datetime
     import argparse
     parser = argparse.ArgumentParser(description="whatsapp-notifier — Live Message Router & Evaluator")
     parser.add_argument("--live", action="store_true", help="Run in live single-message prediction mode")
@@ -1259,7 +1369,11 @@ def main():
     parser.add_argument("--user", type=str, default="u_001", help="Recipient User ID (default: u_001)")
     parser.add_argument("--conv-type", type=str, default="personal", choices=["personal", "group", "business"], help="Conversation type")
     
+    parser.add_argument("--local-time", type=datetime.fromisoformat,
+                        help="Preview delivery at recipient local time (ISO 8601, live mode)")
     args = parser.parse_args()
+    if args.local_time and not args.live:
+        parser.error("--local-time requires --live")
 
     print("=" * 60)
     print("  whatsapp-notifier — AI Message Router")
@@ -1298,6 +1412,10 @@ def main():
         print(f"  Confidence:   {pred['confidence']:.2f}")
         print(f"  Evidence IDs: {pred['evidence_message_ids']}")
         print(f"  Reason:       {pred['reason']}")
+        if args.local_time:
+            window = data["user_lookup"].get(args.user, {}).get("do_not_disturb_window")
+            due = plan_delivery(pred, args.local_time, window)
+            print("  Planned delivery:", due.isoformat() if due else "suppressed")
         return
 
     # Standard batch run

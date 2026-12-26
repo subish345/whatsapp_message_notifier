@@ -53,23 +53,11 @@ def main():
     print("  Evaluation: Predictions vs Ground Truth")
     print("=" * 60)
 
-    if not os.path.exists(OUTPUT_FILE):
-        print(f"\n  ERROR: {OUTPUT_FILE} not found. Run code/main.py first.")
-        sys.exit(1)
-
     if not os.path.exists(SAMPLE_FILE):
         print(f"\n  ERROR: {SAMPLE_FILE} not found.")
         sys.exit(1)
 
-    preds = pd.read_csv(OUTPUT_FILE)
     samples = pd.read_csv(SAMPLE_FILE)
-
-    # The samples have message_ids like sample_msg_XXX; we need to find
-    # if those IDs are in our output. But they WON'T be — sample_messages
-    # are separate from messages.csv. So we run our router on sample_messages
-    # and compare.
-    #
-    # Strategy: import and run the router on sample rows directly.
     print("\n  Re-routing sample messages through the router for evaluation...")
 
     # Import the router
@@ -85,7 +73,7 @@ def main():
 
     results = []
     for _, row in samples.iterrows():
-        pred = route_message(row, data, media_processor)
+        pred = route_message(row[data["messages"].columns], data, media_processor, allow_ai=False)
         gt = {
             "action": row["action"],
             "message_type": row["message_type"],

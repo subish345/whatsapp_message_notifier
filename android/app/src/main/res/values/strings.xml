@@ -1,0 +1,3 @@
+<resources>
+    <string name="counts">Urgent   %1$d      Later   %2$d\nRisk   %3$d      Unreadable   %4$d</string>
+</resources>
